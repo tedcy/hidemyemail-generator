@@ -52,7 +52,8 @@ def test_visible_label_checks_hidden_input_without_replaying(hidden_style):
 
 
 @pytest.mark.skipif(os.environ.get("HME_TEST_LOCAL_BROWSER") != "1", reason="local browser layout check is opt-in")
-def test_credentials_focus_blur_validation_and_rerender_before_submit():
+@pytest.mark.parametrize("paced", [False, True])
+def test_credentials_focus_blur_validation_and_rerender_before_submit(paced):
     playwright_api = pytest.importorskip("playwright.async_api")
 
     async def run():
@@ -72,7 +73,8 @@ def test_credentials_focus_blur_validation_and_rerender_before_submit():
                   <p id="error">无法验证</p>
                   <button id="sign-in" disabled>登录</button>
                   <script>
-                  window.focused=false;window.validated=false;window.submissions=0;
+                  window.focused=false;window.validated=false;window.submissions=0;window.typedKeys=0;
+                  document.addEventListener('keydown',event=>{if(event.key.length===1)window.typedKeys++;});
                   document.addEventListener('pointerdown',event=>{
                     if(event.target.id==='password_text_field'){
                       window.focused=true;document.querySelector('#error').textContent='';
@@ -90,7 +92,11 @@ def test_credentials_focus_blur_validation_and_rerender_before_submit():
                 frame = SimpleNamespace(url="https://idmsa.apple.com/appleauth/auth/authorize/signin",
                     locator=page.locator, get_by_role=page.get_by_role)
                 target = SimpleNamespace(frames=[frame], evaluate=page.evaluate)
-                assistant = LoginAssistant({"apple_id": "fixture@example.test", "password": "FixturePassword!"})
+                config = {"apple_id": "fixture@example.test", "password": "FixturePassword!"}
+                if paced:
+                    config["pacing"] = {"enabled": True, "browser_actions": True, "factor": 1.0,
+                        "delays": {kind: [0, 0] for kind in ("click", "keystroke", "typing_pause", "form")}}
+                assistant = LoginAssistant(config)
                 await assistant.step(target)
                 await assistant.step(target)
                 assert await page.evaluate("window.focused && window.validated")
@@ -106,6 +112,8 @@ def test_credentials_focus_blur_validation_and_rerender_before_submit():
                 await assistant.step(target)
                 await assistant.step(target)
                 assert await page.evaluate("window.submissions") == 1
+                if paced:
+                    assert await page.evaluate("window.typedKeys") >= len(config["apple_id"]) + len(config["password"])
                 assert assistant.password_sent and not assistant.stopped
             finally:
                 await browser.close()

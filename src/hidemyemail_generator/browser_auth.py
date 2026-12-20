@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import random
 import re
 import uuid
 from datetime import datetime, timezone
@@ -96,6 +97,7 @@ class LoginAssistant:
         self.apple_id = str(config.get("apple_id") or "").strip()
         self.password = str(config.get("password") or "")
         self.dashboard = str(config.get("dashboard_url") or DEFAULT_DASHBOARD)
+        self.pacing = config.get("pacing") or {}
         self.entry_clicked = False
         self.username_sent = self.password_sent = self.code_sent = self.stopped = False
         self.remember_me_checked = None
@@ -108,6 +110,35 @@ class LoginAssistant:
     @property
     def enabled(self):
         return bool(self.apple_id and self.password) and not self.stopped
+
+    async def _pause(self, kind):
+        if not self.pacing.get("enabled", False):
+            return
+        minimum, maximum = self.pacing.get("delays", {}).get(kind, (0, 0))
+        factor = float(self.pacing.get("factor", 1.0) or 1.0)
+        lo = max(0.0, float(minimum) * factor)
+        hi = max(lo, float(maximum) * factor)
+        seconds = random.uniform(lo, hi)
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+
+    async def _click(self, target):
+        await self._pause("click")
+        await target.click(timeout=2000)
+
+    async def _type(self, field, value):
+        if not self.pacing.get("browser_actions", False):
+            await field.fill(value, timeout=2000)
+            return
+        await field.fill("", timeout=2000)
+        index = 0
+        while index < len(value):
+            step = 2 if random.random() < 0.12 and index + 1 < len(value) else 1
+            await field.press_sequentially(value[index:index + step], timeout=2000)
+            index += step
+            await self._pause("keystroke")
+            if index < len(value) and random.random() < 0.08:
+                await self._pause("typing_pause")
 
     async def _button(self, frame, name, *, credential=False):
         # Apple's two-step form reuses this ID while changing Continue to Sign in.
@@ -140,7 +171,7 @@ class LoginAssistant:
             label = frame.locator("#remember-me-label")
             if await label.count() == 1 and await label.is_visible():
                 self.stage = "remember_login_label_click"
-                await label.click(timeout=2000)
+                await self._click(label)
             elif await checkbox.is_visible():
                 self.stage = "remember_login_input_check"
                 await checkbox.check(timeout=2000)
@@ -159,9 +190,10 @@ class LoginAssistant:
             if not await field.is_editable():
                 return False
             self.stage = kind + "_field_prepare"
-            await field.click(timeout=2000)
-            await field.fill(value, timeout=2000)
+            await self._click(field)
+            await self._type(field, value)
             await field.press("Tab", timeout=2000)
+            await self._pause("form")
             self.prepared_fields.add(kind)
             self.stage = kind + "_field_prepared"
             # Return to the existing polling loop before submitting so the
@@ -184,7 +216,8 @@ class LoginAssistant:
                     if len(entries) == 1:
                         self.entry_clicked = True
                         self.stage = "login_entry_clicked"
-                        await entries[0].click(timeout=2000)
+                        await self._click(entries[0])
+                        await self._pause("page_warmup")
                 return
             for frame in frames:
                 username = frame.locator("#account_name_text_field")
@@ -202,7 +235,7 @@ class LoginAssistant:
                             return
                         self.username_sent = True
                         self.stage = "account_submit_clicked"
-                        await button.click(timeout=2000)
+                        await self._click(button)
                         self.stage = "account_submitted"
                         return
                 if has_password and not self.password_sent:
@@ -223,7 +256,7 @@ class LoginAssistant:
                     # Set before clicking: navigation/timeouts must never replay credentials.
                     self.username_sent = self.password_sent = True
                     self.stage = "password_submit_clicked"
-                    await button.click(timeout=2000)
+                    await self._click(button)
                     self.stage = "password_submitted"
                     return
                 if self.password_sent and not self.trust_sent:
@@ -237,7 +270,7 @@ class LoginAssistant:
                         # handle this confirmed page before looking for 2FA.
                         self.trust_sent = True
                         self.stage = "browser_trust_clicked"
-                        await button.click(timeout=2000)
+                        await self._click(button)
                         self.stage = "browser_trust_submitted"
                         return
                 if self.password_sent and not self.code_sent and not self.trust_sent:
@@ -257,19 +290,21 @@ class LoginAssistant:
                         self.stage = "unknown_verification_form"
                         continue
                     self.code_sent = True
+                    self.stage = "device_code_prepare"
+                    await self._pause("otp_input")
                     self.stage = "device_code_request"
                     code = await asyncio.to_thread(device_code, self.dashboard, self.apple_id)
                     self.secrets.append(code)
                     if len(visible_single) == 1:
-                        await visible_single[0].fill(code, timeout=2000)
+                        await self._type(visible_single[0], code)
                     else:
                         for item, digit in zip(visible_boxes, code):
-                            await item.fill(digit, timeout=2000)
+                            await self._type(item, digit)
                     self.stage = "device_code_submitted"
                     # Many Apple forms submit after the sixth digit; only click a visible button.
                     button = await self._button(frame, _VERIFY_BUTTON)
                     if button is not None:
-                        await button.click(timeout=2000)
+                        await self._click(button)
                     return
         except Exception as exc:
             self.stopped = True
