@@ -359,6 +359,43 @@ def test_sms_unknown_and_other_origin_stay_manual(kind):
         code.assert_not_called()
 
 
+@pytest.mark.parametrize("count", [5, 6, 7])
+@pytest.mark.parametrize("sms", [False, True])
+def test_current_tel_device_code_requires_exactly_six_boxes_and_device_challenge(count, sms):
+    frame = Frame()
+    frame.text = "验证码已通过短信发送" if sms else "请输入发送到你的 Apple 设备的验证码。"
+    boxes = [Element() for _ in range(count)]
+    frame.fields = {'input.form-security-code-input[type="tel"]': boxes + [Element(visible=False)]}
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    assistant.password_sent = True
+    with patch.object(browser_auth, "device_code", return_value="123456") as code:
+        asyncio.run(assistant.step(Page([frame])))
+        asyncio.run(assistant.step(Page([frame])))
+        if count == 6 and not sms:
+            code.assert_called_once()
+            assert "".join(box.value for box in boxes) == "123456"
+        else:
+            code.assert_not_called()
+            assert not assistant.code_sent
+
+
+def test_disabled_tel_code_form_waits_without_consuming_the_single_attempt():
+    frame = Frame()
+    frame.text = "请输入发送到你的 Apple 设备的验证码。"
+    boxes = [Element(enabled=False) for _ in range(6)]
+    frame.fields = {'input.form-security-code-input[type="tel"]': boxes}
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    assistant.password_sent = True
+    with patch.object(browser_auth, "device_code", return_value="123456") as code:
+        asyncio.run(assistant.step(Page([frame])))
+        code.assert_not_called()
+        for box in boxes:
+            box.enabled = True
+        asyncio.run(assistant.step(Page([frame])))
+        code.assert_called_once()
+        assert assistant.stage == "device_code_submitted"
+
+
 def test_code_failure_stops_auto_fill_and_displays_reason():
     frame = Frame()
     frame.text, frame.fields = "验证码", {'input[autocomplete="one-time-code"]': [Element()]}

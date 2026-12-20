@@ -1,6 +1,8 @@
 """Optional real layout regression using an inert page and no external requests."""
 import asyncio
 import os
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -43,6 +45,48 @@ def test_visible_label_checks_hidden_input_without_replaying(hidden_style):
                 assert await checkbox.is_checked() and assistant.remember_me_checked is True
                 await assistant._remember_login(page.main_frame)
                 assert await checkbox.is_checked()  # Never toggle an already checked input off.
+            finally:
+                await browser.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.environ.get("HME_TEST_LOCAL_BROWSER") != "1", reason="local browser layout check is opt-in")
+def test_device_code_tel_boxes_without_maxlength_or_inputmode():
+    playwright_api = pytest.importorskip("playwright.async_api")
+
+    async def run():
+        async with playwright_api.async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            try:
+                context = await browser.new_context()
+
+                async def block_requests(route):
+                    await route.abort()
+
+                await context.route("**/*", block_requests)
+                page = await context.new_page()
+                await page.set_content('<p>请输入发送到你的 Apple 设备的验证码。</p>' +
+                    '<input class="form-security-code-input" autocomplete="off" type="tel">' * 6 +
+                    '<input class="form-security-code-input" type="tel" style="display:none">' +
+                    """<script>window.submissions=0;document.addEventListener('input',()=>{
+                    const boxes=[...document.querySelectorAll('input')].slice(0,6);
+                    if(boxes.every(el=>/^\\d$/.test(el.value)))window.submissions++;
+                    });</script>""")
+                # Adapt the inert local frame to the helper's trusted-origin
+                # check without navigating or connecting to an external host.
+                frame = SimpleNamespace(url="https://idmsa.apple.com/appleauth/auth/authorize/signin",
+                    locator=page.locator, get_by_role=page.get_by_role)
+                target = SimpleNamespace(frames=[frame], evaluate=page.evaluate)
+                assistant = LoginAssistant({"apple_id": "fixture@example.test", "password": "FixturePassword!"})
+                assistant.password_sent = True
+                with patch("hidemyemail_generator.browser_auth.device_code", return_value="123456") as code:
+                    await assistant.step(target)
+                    await assistant.step(target)
+                    code.assert_called_once()
+                assert await page.locator('input').evaluate_all("els=>els.slice(0,6).map(el=>el.value).join('')") == "123456"
+                assert await page.evaluate("window.submissions") == 1
+                assert assistant.stage == "device_code_submitted" and not assistant.stopped
             finally:
                 await browser.close()
 

@@ -202,8 +202,13 @@ class LoginAssistant:
                         continue
                     single = frame.locator('input[autocomplete="one-time-code"]')
                     boxes = frame.locator('input[maxlength="1"][inputmode="numeric"]')
-                    visible_single = [item for item in await single.all() if await item.is_visible()]
-                    visible_boxes = [item for item in await boxes.all() if await item.is_visible()]
+                    visible_single = [item for item in await single.all() if await item.is_visible() and await item.is_enabled()]
+                    visible_boxes = [item for item in await boxes.all() if await item.is_visible() and await item.is_enabled()]
+                    if len(visible_boxes) != 6:
+                        # Apple's current device-code form has six tel inputs
+                        # without maxlength/inputmode; retain the known class.
+                        boxes = frame.locator('input.form-security-code-input[type="tel"]')
+                        visible_boxes = [item for item in await boxes.all() if await item.is_visible() and await item.is_enabled()]
                     if len(visible_single) != 1 and len(visible_boxes) != 6:
                         self.stage = "unknown_verification_form"
                         continue
