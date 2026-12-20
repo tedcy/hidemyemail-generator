@@ -70,6 +70,7 @@ class Element:
         self.visible = visible
         self.enabled, self.checked, self.on_click = enabled, checked, on_click
         self.on_fill = on_fill
+        self.invalid = False
 
     async def fill(self, value, **_kwargs):
         self.value = value
@@ -123,11 +124,20 @@ class Locator:
     async def fill(self, value, **kwargs):
         await self.elements[0].fill(value, **kwargs)
 
+    async def input_value(self, **_kwargs):
+        return self.elements[0].value
+
+    async def is_editable(self):
+        return await self.is_enabled()
+
+    async def press(self, key, **_kwargs):
+        assert key == "Tab"
+
     async def inner_text(self, **_kwargs):
         return self.text
 
-    async def get_attribute(self, _name):
-        return None
+    async def get_attribute(self, name):
+        return "true" if name == "aria-invalid" and self.elements[0].invalid else None
 
 
 class Frame:
@@ -168,6 +178,11 @@ class Page:
         self.notices.append(message)
 
 
+async def advance(assistant, page, count=4):
+    for _ in range(count):
+        await assistant.step(page)
+
+
 @pytest.mark.parametrize("host", ["www.icloud.com", "www.icloud.com.cn"])
 def test_homepage_opens_login_once_then_continues_in_iframe(host):
     async def run():
@@ -182,7 +197,7 @@ def test_homepage_opens_login_once_then_continues_in_iframe(host):
         frame, username = Frame(), Element()
         frame.fields["#account_name_text_field"] = [username]
         page.frames = [frame]
-        await assistant.step(page)
+        await advance(assistant, page)
         assert username.value == "owner@example.test" and frame.button.clicks == 1
         assert entry.clicks == 1
     asyncio.run(run())
@@ -192,7 +207,7 @@ def test_existing_login_iframe_has_priority_over_homepage_entry():
     frame, entry, username = Frame(), Element(), Element()
     frame.fields["#account_name_text_field"] = [username]
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
-    asyncio.run(assistant.step(Page([frame], [entry])))
+    asyncio.run(advance(assistant, Page([frame], [entry])))
     assert username.value == "owner@example.test" and entry.clicks == 0
 
 
@@ -221,15 +236,13 @@ def test_login_each_stage_only_once_and_code_only_after_form(combined, digits):
             frame.fields["#password_text_field"] = [password]
             frame.button_name = "Sign in"
         with patch.object(browser_auth, "device_code", return_value="123456") as code:
-            await assistant.step(page)
-            await assistant.step(page)
+            await advance(assistant, page)
             assert username.value == "owner@example.test" and frame.button.clicks == 1
             code.assert_not_called()
             if not combined:
                 frame.fields = {"#password_text_field": [password]}
                 frame.button_name = "Sign in"
-                await assistant.step(page)
-                await assistant.step(page)
+                await advance(assistant, page)
             assert password.value == "SharedPassword!"
             boxes = [Element() for _ in range(digits)]
             selector = 'input[autocomplete="one-time-code"]' if digits == 1 else 'input[maxlength="1"][inputmode="numeric"]'
@@ -249,16 +262,14 @@ def test_visible_password_during_continue_does_not_skip_final_signin(label):
         frame.fields = {"#account_name_text_field": [username], "#password_text_field": [password]}
         page = Page([frame])
         assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
-        await assistant.step(page)
-        await assistant.step(page)
+        await advance(assistant, page)
         assert frame.button.clicks == 1 and assistant.username_sent and not assistant.password_sent
         assert password.value == ""
         frame.button_name, frame.button.enabled = label, False
         await assistant.step(page)
         assert frame.button.clicks == 1 and not assistant.password_sent
         frame.button.enabled = True
-        await assistant.step(page)
-        await assistant.step(page)
+        await advance(assistant, page)
         assert frame.button.clicks == 2 and assistant.password_sent
         assert password.value == "SharedPassword!" and assistant.stage == "password_submitted"
     asyncio.run(run())
@@ -276,9 +287,45 @@ def test_button_initially_disabled_until_credentials_are_filled(combined):
     if combined:
         frame.fields["#password_text_field"] = [password]
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
-    asyncio.run(assistant.step(Page([frame])))
+    asyncio.run(advance(assistant, Page([frame])))
     assert frame.button.clicks == 1 and assistant.username_sent
     assert assistant.password_sent == combined
+
+
+def test_password_re_render_and_validation_finish_before_one_submission():
+    async def run():
+        frame, username, password = Frame(), Element(), Element()
+        frame.button_name = "登录"
+        frame.fields = {"#account_name_text_field": [username], "#password_text_field": [password]}
+        page = Page([frame])
+        assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+        await assistant.step(page)
+        assert assistant.stage == "account_field_prepared" and frame.button.clicks == 0
+        await assistant.step(page)
+        assert assistant.stage == "password_field_prepared" and frame.button.clicks == 0
+        password.value = ""  # A late page render resets the controlled input.
+        await assistant.step(page)
+        assert password.value == "SharedPassword!" and frame.button.clicks == 0
+        password.invalid = True
+        await assistant.step(page)
+        assert assistant.stage == "waiting_password_validation" and not assistant.password_sent
+        password.invalid = False
+        await advance(assistant, page)
+        assert frame.button.clicks == 1 and assistant.password_sent
+    asyncio.run(run())
+
+
+def test_password_submit_timeout_is_not_replayed_after_field_preparation():
+    frame = Frame()
+    frame.button_name = "登录"
+    frame.fields = {"#account_name_text_field": [Element()], "#password_text_field": [Element()]}
+    def failed_click():
+        raise TimeoutError("submission result is unknown")
+    frame.button.on_click = failed_click
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    asyncio.run(advance(assistant, Page([frame]), count=6))
+    assert frame.button.clicks == 1 and assistant.password_sent and assistant.stopped
+    assert assistant.stage == "password_submit_clicked"
 
 
 @pytest.mark.parametrize("visible,checked", [(False, False), (False, True), (True, False), (True, True)])
@@ -292,8 +339,7 @@ def test_remember_me_is_checked_before_final_submit_without_toggling_off(visible
     submitted = []
     frame.button.on_click = lambda: submitted.append(checkbox.checked)
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
-    asyncio.run(assistant.step(Page([frame])))
-    asyncio.run(assistant.step(Page([frame])))
+    asyncio.run(advance(assistant, Page([frame])))
     assert submitted == [True] and checkbox.checked and assistant.remember_me_checked
     assert label.clicks == int(not checked)
     assert checkbox.clicks == 0
@@ -307,8 +353,7 @@ def test_remember_me_click_that_does_not_check_stops_before_submission():
                     "#remember-me": [checkbox], "#remember-me-label": [label]}
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
     page = Page([frame])
-    asyncio.run(assistant.step(page))
-    asyncio.run(assistant.step(page))
+    asyncio.run(advance(assistant, page))
     assert label.clicks == 1 and frame.button.clicks == 0
     assert assistant.stopped and not assistant.password_sent and assistant.remember_me_checked is False
     assert page.notices and assistant.stage == "remember_login_verify"
@@ -326,8 +371,7 @@ def test_label_interception_records_unchecked_state_and_specific_failure():
                     "#remember-me": [checkbox], "#remember-me-label": [label]}
     page = Page([frame])
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
-    asyncio.run(assistant.step(page))
-    asyncio.run(assistant.step(page))
+    asyncio.run(advance(assistant, page))
     assert label.clicks == 1 and checkbox.clicks == 0 and frame.button.clicks == 0
     assert assistant.remember_me_checked is False and assistant.stage == "remember_login_label_click"
     assert assistant.error_code == "apple_remember_login_failed"
@@ -341,7 +385,7 @@ def test_native_checkbox_is_used_when_no_label_is_present():
     frame.fields = {"#account_name_text_field": [Element()], "#password_text_field": [Element()],
                     "#remember-me": [checkbox]}
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
-    asyncio.run(assistant.step(Page([frame])))
+    asyncio.run(advance(assistant, Page([frame])))
     assert checkbox.clicks == 1 and frame.button.clicks == 1 and assistant.remember_me_checked is True
 
 

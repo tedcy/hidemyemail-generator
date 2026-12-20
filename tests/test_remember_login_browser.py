@@ -52,6 +52,68 @@ def test_visible_label_checks_hidden_input_without_replaying(hidden_style):
 
 
 @pytest.mark.skipif(os.environ.get("HME_TEST_LOCAL_BROWSER") != "1", reason="local browser layout check is opt-in")
+def test_credentials_focus_blur_validation_and_rerender_before_submit():
+    playwright_api = pytest.importorskip("playwright.async_api")
+
+    async def run():
+        async with playwright_api.async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            try:
+                context = await browser.new_context()
+
+                async def block_requests(route):
+                    await route.abort()
+
+                await context.route("**/*", block_requests)
+                page = await context.new_page()
+                await page.set_content("""
+                  <input id="account_name_text_field">
+                  <input id="password_text_field" type="password">
+                  <p id="error">无法验证</p>
+                  <button id="sign-in" disabled>登录</button>
+                  <script>
+                  window.focused=false;window.validated=false;window.submissions=0;
+                  document.addEventListener('pointerdown',event=>{
+                    if(event.target.id==='password_text_field'){
+                      window.focused=true;document.querySelector('#error').textContent='';
+                    }
+                  });
+                  document.addEventListener('focusout',event=>{
+                    if(event.target.id==='password_text_field'){
+                      window.validated=window.focused && !!event.target.value;
+                      document.querySelector('#sign-in').disabled=!window.validated;
+                    }
+                  });
+                  document.querySelector('#sign-in').onclick=()=>window.submissions++;
+                  </script>
+                """)
+                frame = SimpleNamespace(url="https://idmsa.apple.com/appleauth/auth/authorize/signin",
+                    locator=page.locator, get_by_role=page.get_by_role)
+                target = SimpleNamespace(frames=[frame], evaluate=page.evaluate)
+                assistant = LoginAssistant({"apple_id": "fixture@example.test", "password": "FixturePassword!"})
+                await assistant.step(target)
+                await assistant.step(target)
+                assert await page.evaluate("window.focused && window.validated")
+                assert await page.locator("#error").inner_text() == ""
+                assert await page.evaluate("window.submissions") == 0
+                # Simulate late framework hydration replacing and clearing the field.
+                await page.evaluate("""()=>{const old=document.querySelector('#password_text_field');
+                  const next=old.cloneNode();next.value='';old.replaceWith(next);
+                  window.validated=false;document.querySelector('#sign-in').disabled=true;}""")
+                await assistant.step(target)
+                assert await page.evaluate("window.submissions") == 0
+                assert await page.locator("#password_text_field").input_value() == "FixturePassword!"
+                await assistant.step(target)
+                await assistant.step(target)
+                assert await page.evaluate("window.submissions") == 1
+                assert assistant.password_sent and not assistant.stopped
+            finally:
+                await browser.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.environ.get("HME_TEST_LOCAL_BROWSER") != "1", reason="local browser layout check is opt-in")
 def test_device_code_tel_boxes_without_maxlength_or_inputmode():
     playwright_api = pytest.importorskip("playwright.async_api")
 

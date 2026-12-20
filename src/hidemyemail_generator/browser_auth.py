@@ -100,6 +100,7 @@ class LoginAssistant:
         self.username_sent = self.password_sent = self.code_sent = self.stopped = False
         self.remember_me_checked = None
         self.trust_sent = False
+        self.prepared_fields = set()
         self.stage = "manual" if not self.apple_id or not self.password else "login_page"
         self.error_code = None
         self.secrets = [v for v in (self.apple_id, self.password) if v]
@@ -150,6 +151,27 @@ class LoginAssistant:
         if not self.remember_me_checked:
             raise RuntimeError("remember_login_unavailable")
 
+    async def _prepare_field(self, field, value, kind):
+        self.stage = "waiting_" + kind + "_field"
+        actual = await field.input_value(timeout=2000)
+        matches = actual == value if kind == "password" else actual.strip().casefold() == value.casefold()
+        if kind not in self.prepared_fields or not matches:
+            if not await field.is_editable():
+                return False
+            self.stage = kind + "_field_prepare"
+            await field.click(timeout=2000)
+            await field.fill(value, timeout=2000)
+            await field.press("Tab", timeout=2000)
+            self.prepared_fields.add(kind)
+            self.stage = kind + "_field_prepared"
+            # Return to the existing polling loop before submitting so the
+            # page can finish validation or replace the input during rendering.
+            return False
+        if await field.get_attribute("aria-invalid") == "true":
+            self.stage = "waiting_" + kind + "_validation"
+            return False
+        return True
+
     async def step(self, page):
         if not self.enabled:
             return
@@ -172,8 +194,10 @@ class LoginAssistant:
                 if has_user and not self.username_sent:
                     button = await self._button(frame, _ACCOUNT_BUTTON, credential=True)
                     if button is not None:
-                        await username.fill(self.apple_id, timeout=2000)
-                        if not await button.is_enabled():
+                        if not await self._prepare_field(username, self.apple_id, "account"):
+                            return
+                        button = await self._button(frame, _ACCOUNT_BUTTON, credential=True)
+                        if button is None or not await button.is_enabled():
                             self.stage = "waiting_account_submit"
                             return
                         self.username_sent = True
@@ -187,10 +211,13 @@ class LoginAssistant:
                         self.stage = "waiting_password_submit"
                         continue
                     if has_user and not self.username_sent:
-                        await username.fill(self.apple_id, timeout=2000)
-                    await password.fill(self.password, timeout=2000)
+                        if not await self._prepare_field(username, self.apple_id, "account"):
+                            return
+                    if not await self._prepare_field(password, self.password, "password"):
+                        return
                     await self._remember_login(frame)
-                    if not await button.is_enabled():
+                    button = await self._button(frame, _PASSWORD_BUTTON, credential=True)
+                    if button is None or not await button.is_enabled() or await password.input_value(timeout=2000) != self.password:
                         self.stage = "waiting_password_submit"
                         return
                     # Set before clicking: navigation/timeouts must never replay credentials.
