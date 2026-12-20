@@ -359,6 +359,43 @@ def test_sms_unknown_and_other_origin_stay_manual(kind):
         code.assert_not_called()
 
 
+@pytest.mark.parametrize("prompt,button", [("信任此浏览器吗？", "信任"), ("Trust this browser?", "Trust")])
+@pytest.mark.parametrize("code_sent", [False, True])
+def test_browser_trust_is_submitted_once_after_password_with_exact_button(prompt, button, code_sent):
+    frame = Frame()
+    frame.text, frame.button_name = prompt + " 下次登录不要求验证码。", button
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    assistant.password_sent, assistant.code_sent = True, code_sent
+    with patch.object(browser_auth, "device_code") as code:
+        asyncio.run(assistant.step(Page([frame])))
+        asyncio.run(assistant.step(Page([frame])))
+        code.assert_not_called()
+    assert frame.button.clicks == 1 and assistant.trust_sent
+    assert assistant.stage == "browser_trust_submitted"
+
+
+@pytest.mark.parametrize("kind", ["before_login", "untrusted", "decline_only", "ambiguous", "disabled", "no_prompt"])
+def test_browser_trust_unrecognized_or_unavailable_remains_manual(kind):
+    frame = Frame()
+    frame.text, frame.button_name = "信任此浏览器吗？", "信任"
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    assistant.password_sent, assistant.code_sent = kind != "before_login", True
+    if kind == "untrusted":
+        frame.url = "https://idmsa.apple.com.example.test/login"
+    elif kind == "decline_only":
+        frame.button_name = "不信任"
+    elif kind == "disabled":
+        frame.button.enabled = False
+    elif kind == "no_prompt":
+        frame.text = "Unknown page"
+    if kind == "ambiguous":
+        with patch.object(frame, "get_by_role", return_value=Locator([frame.button, Element()])):
+            asyncio.run(assistant.step(Page([frame])))
+    else:
+        asyncio.run(assistant.step(Page([frame])))
+    assert frame.button.clicks == 0 and not assistant.trust_sent
+
+
 @pytest.mark.parametrize("count", [5, 6, 7])
 @pytest.mark.parametrize("sms", [False, True])
 def test_current_tel_device_code_requires_exactly_six_boxes_and_device_challenge(count, sms):
@@ -418,11 +455,13 @@ def test_failure_captures_main_and_cross_origin_frame_with_secret_seed(tmp_path)
     script.write_text("(() => {const secrets = new Set();return {};})()")
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
     assistant.remember_me_checked = True
+    assistant.trust_sent = True
     key = asyncio.run(browser_auth.save_failure(Page(frames), tmp_path, assistant, "authorization_timeout", str(script)))
     summary = json.loads((tmp_path / (key + ".json")).read_text())
     dom = gzip.decompress((tmp_path / (key + ".dom.json.gz")).read_bytes()).decode()
     assert len(summary["frames"]) == 2 and all(frame.snapshots == 1 for frame in frames)
     assert summary["remember_me_checked"] == assistant.remember_me_checked
+    assert summary["browser_trust_clicked"] is True
     assert '"id": "password_text_field"' in dom and '"visible": true' in dom
     for secret in ("SharedPassword!", "owner@example.test", "QuerySecret"):
         assert secret not in dom and secret not in json.dumps(summary)

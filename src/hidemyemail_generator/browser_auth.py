@@ -17,6 +17,8 @@ DEFAULT_DASHBOARD = "http://127.0.0.1:18741"
 _ACCOUNT_BUTTON = re.compile(r"^(继续|Continue)$", re.I)
 _PASSWORD_BUTTON = re.compile(r"^(登录|登入|Sign\s+in)$", re.I)
 _VERIFY_BUTTON = re.compile(r"^(继续|验证|Continue|Verify)$", re.I)
+_TRUST_TEXT = re.compile(r"信任此浏览器|信任此瀏覽器|trust this browser", re.I)
+_TRUST_BUTTON = re.compile(r"^(信任|Trust)$", re.I)
 _CODE_TEXT = re.compile(r"双重认证|two.factor authentication|verification code|验证码", re.I)
 _SMS_TEXT = re.compile(r"短信|text message|sent.{0,30}(phone|number)", re.I)
 LOGIN_ERRORS = {
@@ -97,6 +99,7 @@ class LoginAssistant:
         self.entry_clicked = False
         self.username_sent = self.password_sent = self.code_sent = self.stopped = False
         self.remember_me_checked = None
+        self.trust_sent = False
         self.stage = "manual" if not self.apple_id or not self.password else "login_page"
         self.error_code = None
         self.secrets = [v for v in (self.apple_id, self.password) if v]
@@ -196,7 +199,21 @@ class LoginAssistant:
                     await button.click(timeout=2000)
                     self.stage = "password_submitted"
                     return
-                if self.password_sent and not self.code_sent:
+                if self.password_sent and not self.trust_sent:
+                    text = await frame.locator("body").inner_text(timeout=2000)
+                    if _TRUST_TEXT.search(text):
+                        button = await self._button(frame, _TRUST_BUTTON)
+                        if button is None:
+                            self.stage = "waiting_browser_trust"
+                            continue
+                        # Trust prompts mention verification codes too, so
+                        # handle this confirmed page before looking for 2FA.
+                        self.trust_sent = True
+                        self.stage = "browser_trust_clicked"
+                        await button.click(timeout=2000)
+                        self.stage = "browser_trust_submitted"
+                        return
+                if self.password_sent and not self.code_sent and not self.trust_sent:
                     text = await frame.locator("body").inner_text(timeout=2000)
                     if not _CODE_TEXT.search(text) or _SMS_TEXT.search(text):
                         continue
@@ -268,6 +285,7 @@ async def save_failure(page, directory, assistant: LoginAssistant, reason: str, 
     meta = {"id": diagnostic_id, "timestamp": datetime.now(timezone.utc).isoformat(),
             "stage": assistant.stage, "reason": reason, "error_code": assistant.error_code,
             "remember_me_checked": assistant.remember_me_checked,
+            "browser_trust_clicked": assistant.trust_sent,
             "frames": [], "complete": False}
     try:
         directory = Path(directory)

@@ -87,6 +87,18 @@ def test_device_code_tel_boxes_without_maxlength_or_inputmode():
                 assert await page.locator('input').evaluate_all("els=>els.slice(0,6).map(el=>el.value).join('')") == "123456"
                 assert await page.evaluate("window.submissions") == 1
                 assert assistant.stage == "device_code_submitted" and not assistant.stopped
+                await page.set_content("""
+                  <h1>信任此浏览器吗？</h1>
+                  <p>如果你选择信任此浏览器，下次登录时将不要求验证码。</p>
+                  <button onclick="window.selected='upgrade'">升级</button>
+                  <button onclick="window.selected='decline'">不信任</button>
+                  <button type="submit" onclick="window.trustClicks=(window.trustClicks||0)+1">信任</button>
+                """)
+                await assistant.step(target)
+                await assistant.step(target)
+                assert await page.evaluate("window.trustClicks") == 1
+                assert await page.evaluate("window.selected || null") is None
+                assert assistant.stage == "browser_trust_submitted" and not assistant.stopped
             finally:
                 await browser.close()
 
