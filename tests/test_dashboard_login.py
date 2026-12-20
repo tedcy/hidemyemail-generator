@@ -295,8 +295,8 @@ def test_remember_me_is_checked_before_final_submit_without_toggling_off(visible
     asyncio.run(assistant.step(Page([frame])))
     asyncio.run(assistant.step(Page([frame])))
     assert submitted == [True] and checkbox.checked and assistant.remember_me_checked
-    assert label.clicks == int(not visible and not checked)
-    assert checkbox.clicks == int(visible and not checked)
+    assert label.clicks == int(not checked)
+    assert checkbox.clicks == 0
 
 
 def test_remember_me_click_that_does_not_check_stops_before_submission():
@@ -311,7 +311,38 @@ def test_remember_me_click_that_does_not_check_stops_before_submission():
     asyncio.run(assistant.step(page))
     assert label.clicks == 1 and frame.button.clicks == 0
     assert assistant.stopped and not assistant.password_sent and assistant.remember_me_checked is False
-    assert page.notices and assistant.stage == "remember_login"
+    assert page.notices and assistant.stage == "remember_login_verify"
+    assert assistant.error_code == "apple_remember_login_failed" and "保持我的登录状态" in page.notices[0]
+
+
+def test_label_interception_records_unchecked_state_and_specific_failure():
+    frame = Frame()
+    frame.button_name = "登录"
+    checkbox = Element(visible=True)
+    def intercept():
+        raise TimeoutError("private transport detail must not be emitted")
+    label = Element(on_click=intercept)
+    frame.fields = {"#account_name_text_field": [Element()], "#password_text_field": [Element()],
+                    "#remember-me": [checkbox], "#remember-me-label": [label]}
+    page = Page([frame])
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    asyncio.run(assistant.step(page))
+    asyncio.run(assistant.step(page))
+    assert label.clicks == 1 and checkbox.clicks == 0 and frame.button.clicks == 0
+    assert assistant.remember_me_checked is False and assistant.stage == "remember_login_label_click"
+    assert assistant.error_code == "apple_remember_login_failed"
+    assert "private transport" not in page.notices[0]
+
+
+def test_native_checkbox_is_used_when_no_label_is_present():
+    frame = Frame()
+    frame.button_name = "登录"
+    checkbox = Element(visible=True)
+    frame.fields = {"#account_name_text_field": [Element()], "#password_text_field": [Element()],
+                    "#remember-me": [checkbox]}
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    asyncio.run(assistant.step(Page([frame])))
+    assert checkbox.clicks == 1 and frame.button.clicks == 1 and assistant.remember_me_checked is True
 
 
 @pytest.mark.parametrize("kind", ["sms", "unknown", "untrusted"])

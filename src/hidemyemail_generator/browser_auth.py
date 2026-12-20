@@ -25,6 +25,7 @@ LOGIN_ERRORS = {
     "apple_account_ambiguous": "Apple dashboard 中该 Apple ID 有重复记录；已停止自动取码，请手动完成验证。",
     "apple_device_code_unavailable": "该 Apple 账号的设备无法取验证码；已停止自动取码，请手动完成验证。",
     "apple_pairing_code_only": "设备返回了配对码，不能用于网页授权；请手动获取验证码。",
+    "apple_remember_login_failed": "未能勾选并确认“保持我的登录状态”，尚未自动提交密码；请手动勾选后继续登录。",
     "apple_login_assistance_failed": "自动填写未完成；请在当前窗口手动继续登录和验证。",
 }
 
@@ -128,16 +129,20 @@ class LoginAssistant:
         self.stage = "remember_login"
         if count != 1 or not await checkbox.is_enabled():
             raise RuntimeError("remember_login_unavailable")
-        if not await checkbox.is_checked():
-            if await checkbox.is_visible():
+        self.remember_me_checked = await checkbox.is_checked()
+        if not self.remember_me_checked:
+            # Playwright treats opacity:0 inputs as visible. Apple's overlaid
+            # label owns pointer hits, so always prefer that visible control.
+            label = frame.locator("#remember-me-label")
+            if await label.count() == 1 and await label.is_visible():
+                self.stage = "remember_login_label_click"
+                await label.click(timeout=2000)
+            elif await checkbox.is_visible():
+                self.stage = "remember_login_input_check"
                 await checkbox.check(timeout=2000)
             else:
-                # The native input is hidden in Apple's current form; its label
-                # is the visible control and must be checked after clicking it.
-                label = frame.locator("#remember-me-label")
-                if await label.count() != 1 or not await label.is_visible():
-                    raise RuntimeError("remember_login_unavailable")
-                await label.click(timeout=2000)
+                raise RuntimeError("remember_login_unavailable")
+        self.stage = "remember_login_verify"
         self.remember_me_checked = await checkbox.is_checked()
         if not self.remember_me_checked:
             raise RuntimeError("remember_login_unavailable")
@@ -219,7 +224,10 @@ class LoginAssistant:
                     return
         except Exception as exc:
             self.stopped = True
-            self.error_code = str(exc) if self.stage == "device_code_request" and str(exc) in LOGIN_ERRORS else "apple_login_assistance_failed"
+            if self.stage.startswith("remember_login"):
+                self.error_code = "apple_remember_login_failed"
+            else:
+                self.error_code = str(exc) if self.stage == "device_code_request" and str(exc) in LOGIN_ERRORS else "apple_login_assistance_failed"
             try:
                 await page.evaluate("""message => {
                   const notice = document.createElement('div');
