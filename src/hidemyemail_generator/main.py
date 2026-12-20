@@ -932,7 +932,6 @@ def generatecommand(
         )
     except KeyboardInterrupt:
         return
-
     write_result_json(result_json, result)
     if result_json and not result["ok"]:
         raise click.ClickException(result["error"]["message"])
@@ -1036,13 +1035,33 @@ def whoamicommand(cookie_file: str, region: str, result_json: Optional[str]):
     type=click.IntRange(30, 900),
     help="Maximum time to wait for authorization / 授权等待秒数",
 )
+@click.option("--login-stdin", is_flag=True, default=False, help="Read optional login credentials from a private input pipe")
+@click.option("--diagnostics-dir", default="", type=click.Path())
+@click.option("--diagnostics-script", default="", type=click.Path())
 def capturecookiecommand(
     cookie_file: str,
     region: str,
     browser: str,
     timeout_seconds: int,
+    login_stdin: bool = False,
+    diagnostics_dir: str = "",
+    diagnostics_script: str = "",
 ):
     "Open iCloud Plus and capture the Hide My Email request cookie / 自动捕获 iCloud Cookie"
+    login = None
+    if login_stdin:
+        try:
+            raw = sys.stdin.readline(16385)
+            login = json.loads(raw) if len(raw) <= 16384 else None
+            if not isinstance(login, dict):
+                raise ValueError()
+        except Exception:
+            raise click.ClickException("Invalid private login input") from None
+    options = {}
+    if login:
+        options["login"] = login
+    if diagnostics_dir and diagnostics_script:
+        options.update(diagnostics_dir=diagnostics_dir, diagnostics_script=diagnostics_script)
     try:
         ok = asyncio.run(
             _capture_cookie(
@@ -1050,10 +1069,14 @@ def capturecookiecommand(
                 region,
                 browser=browser,
                 timeout_seconds=timeout_seconds,
+                **options,
             )
         )
     except KeyboardInterrupt:
         return
+    finally:
+        if login:
+            login.clear()
 
     if not ok:
         raise click.ClickException("Could not capture the iCloud cookie")
@@ -1841,7 +1864,12 @@ async def _capture_cookie(
     *,
     browser: str = "auto",
     timeout_seconds: int = 300,
+    login: dict | None = None,
+    diagnostics_dir: str = "",
+    diagnostics_script: str = "",
 ) -> bool:
+    from .browser_auth import LoginAssistant, save_failure
+    assistant = LoginAssistant(login)
     console = Console()
     try:
         from playwright.async_api import async_playwright
@@ -1901,71 +1929,98 @@ async def _capture_cookie(
 
         page = context.pages[0] if context.pages else await context.new_page()
 
-        async def capture_request_cookie(request) -> None:
-            maildomain_host = hidemyemail_list_request_host(request.url, region)
-            if not maildomain_host:
-                return
-            try:
-                cookie = await browser_request_cookie_header(request, context)
-                if cookie and not captured.done():
-                    captured.set_result((request.url, cookie, maildomain_host))
-            except Exception:
-                return
+        async def diagnose(reason):
+            if assistant.error_code:
+                console.print("HME_AUTH_ASSISTANCE=" + assistant.error_code)
+            if diagnostics_dir and diagnostics_script:
+                diagnostic = await save_failure(page, diagnostics_dir, assistant, reason, diagnostics_script)
+                if diagnostic:
+                    console.print("HME_AUTH_DIAGNOSTIC=" + diagnostic)
+                else:
+                    console.print("HME_AUTH_DIAGNOSTIC_UNAVAILABLE")
 
-        def on_request(request):
-            asyncio.create_task(capture_request_cookie(request))
 
-        context.on("request", on_request)
+        try:
+            async def capture_request_cookie(request) -> None:
+                maildomain_host = hidemyemail_list_request_host(request.url, region)
+                if not maildomain_host:
+                    return
+                try:
+                    cookie = await browser_request_cookie_header(request, context)
+                    if cookie and not captured.done():
+                        captured.set_result((request.url, cookie, maildomain_host))
+                except Exception:
+                    return
 
-        console.print(
-            "A browser window opened. Log in if needed; the tool will click Hide My Email and capture the request. / 已打开浏览器；如需登录请先登录，工具会点击隐藏邮件地址并捕获请求。"
-        )
-        await page.goto(COOKIE_CAPTURE_URLS[region], wait_until="domcontentloaded")
+            def on_request(request):
+                asyncio.create_task(capture_request_cookie(request))
 
-        clicked = False
-        deadline = loop.time() + timeout_seconds
-        selectors = [
-            'article:has-text("Hide My Email") button',
-            'article:has-text("隐藏邮件地址") button',
-            'button[aria-label*="隐藏邮件地址"]',
-            'button[aria-label*="Hide My Email"]',
-            '[data-testid="hidemyemail-app-icon"]',
-            "text=隐藏邮件地址",
-            "text=Hide My Email",
-        ]
+            context.on("request", on_request)
 
-        while not captured.done() and loop.time() < deadline:
-            if not clicked:
-                for selector in selectors:
-                    locator = page.locator(selector).first
-                    try:
-                        if await locator.count():
-                            await locator.click(timeout=2000)
-                            clicked = True
-                            break
-                    except Exception:
-                        continue
-            await asyncio.sleep(1)
-
-        if not captured.done():
-            await context.close()
-            console.log(
-                "[bold red][ERR][/] Timed out waiting for the Hide My Email app request / 等待隐藏邮件地址应用请求超时"
+            console.print(
+                "A browser window opened. Log in if needed; the tool will click Hide My Email and capture the request. / 已打开浏览器；如需登录请先登录，工具会点击隐藏邮件地址并捕获请求。"
             )
-            return False
+            deadline = loop.time() + timeout_seconds
+            await page.goto(COOKIE_CAPTURE_URLS[region], wait_until="domcontentloaded")
 
-        request_url, cookie, captured_maildomain_host = captured.result()
-        account = await fetch_account_info_from_cookie(
-            cookie, region, captured_maildomain_host
-        )
-        if "error" in account:
-            await context.close()
-            console.log(f"[bold red][ERR][/] Captured cookie did not validate: {account['error']}")
-            return False
+            clicked = False
+            selectors = [
+                'article:has-text("Hide My Email") button',
+                'article:has-text("隐藏邮件地址") button',
+                'button[aria-label*="隐藏邮件地址"]',
+                'button[aria-label*="Hide My Email"]',
+                '[data-testid="hidemyemail-app-icon"]',
+                "text=隐藏邮件地址",
+                "text=Hide My Email",
+            ]
 
-        maildomain_host = account.get("detectedMaildomainHost") or ""
-        write_captured_cookie(cookie_file, cookie, region, request_url, maildomain_host)
-        await context.close()
+            while not captured.done() and loop.time() < deadline:
+                try:
+                    await asyncio.wait_for(assistant.step(page), timeout=max(0.01, deadline - loop.time()))
+                except asyncio.TimeoutError:
+                    break
+                if not clicked:
+                    for selector in selectors:
+                        locator = page.locator(selector).first
+                        try:
+                            if await locator.count():
+                                await locator.click(timeout=2000)
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+                await asyncio.sleep(1)
+
+            if not captured.done():
+                await diagnose("authorization_timeout")
+                console.log(
+                    "[bold red][ERR][/] Timed out waiting for the Hide My Email app request / 等待隐藏邮件地址应用请求超时"
+                )
+                return False
+
+            request_url, cookie, captured_maildomain_host = captured.result()
+            account = await fetch_account_info_from_cookie(
+                cookie, region, captured_maildomain_host
+            )
+            if "error" in account:
+                await diagnose("cookie_validation_failed")
+                console.log("[bold red][ERR][/] Captured cookie did not validate")
+                return False
+
+            maildomain_host = account.get("detectedMaildomainHost") or ""
+            write_captured_cookie(cookie_file, cookie, region, request_url, maildomain_host)
+            # Retain a redacted candidate until the caller finishes identity/list
+            # validation. The caller discards it only after final acceptance.
+            await diagnose("awaiting_parent_validation")
+        except Exception:
+            await diagnose("authorization_failed")
+            return False
+        finally:
+            assistant.clear()
+            try:
+                await context.close()
+            except Exception:
+                pass
 
     console.log(f'[bold green][OK][/] Captured and saved cookie to "{cookie_file}" / 已捕获并保存 Cookie')
     await _whoami(cookie_file, region)

@@ -416,6 +416,21 @@ the previous file is backed up as:
 cookies.txt.bak
 ```
 
+### Local Integration
+
+For local integrations, `capture-cookie --login-stdin` accepts one JSON line on a
+private standard-input pipe with `apple_id`, `password`, and `dashboard_url`
+(default `http://127.0.0.1:18741`). Credentials must not be passed in command-line
+arguments. Known Apple login forms are filled once per stage; a recognized device
+verification form requests a code from `/api/hme/code` using the dashboard's
+existing page token. Unknown forms remain available for manual completion.
+
+`--diagnostics-dir` and `--diagnostics-script` enable per-frame redacted DOM export
+using the caller's existing capture script. A failed capture emits only a diagnostic
+ID. A successful capture also emits a candidate snapshot ID so the caller can
+retain it on identity/list validation failure or delete it after final acceptance.
+The defaults preserve manual capture without diagnostics.
+
 ### Manual Capture
 
 1. Open `https://www.icloud.com/icloudplus/` (use `www.icloud.com.cn` for China).
