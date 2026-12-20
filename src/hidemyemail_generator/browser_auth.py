@@ -92,6 +92,7 @@ class LoginAssistant:
         self.apple_id = str(config.get("apple_id") or "").strip()
         self.password = str(config.get("password") or "")
         self.dashboard = str(config.get("dashboard_url") or DEFAULT_DASHBOARD)
+        self.entry_clicked = False
         self.username_sent = self.password_sent = self.code_sent = self.stopped = False
         self.stage = "manual" if not self.apple_id or not self.password else "login_page"
         self.error_code = None
@@ -115,10 +116,17 @@ class LoginAssistant:
         if not self.enabled:
             return
         try:
-            for frame in page.frames:
-                host = urlsplit(frame.url).hostname or ""
-                if host not in {"idmsa.apple.com", "idmsa.apple.com.cn"}:
-                    continue
+            frames = [frame for frame in page.frames
+                      if urlsplit(frame.url).hostname in {"idmsa.apple.com", "idmsa.apple.com.cn"}]
+            if not frames and not self.entry_clicked and not self.username_sent:
+                if urlsplit(page.url).hostname in {"icloud.com", "www.icloud.com", "icloud.com.cn", "www.icloud.com.cn"}:
+                    entries = [item for item in await page.locator(".sign-in-button").all() if await item.is_visible()]
+                    if len(entries) == 1:
+                        self.entry_clicked = True
+                        self.stage = "login_entry_clicked"
+                        await entries[0].click(timeout=2000)
+                return
+            for frame in frames:
                 username = frame.locator("#account_name_text_field")
                 password = frame.locator("#password_text_field")
                 has_user = await username.count() == 1 and await username.is_visible()

@@ -64,9 +64,10 @@ def test_dashboard_unavailable_does_not_expose_transport_error():
 
 
 class Element:
-    def __init__(self):
+    def __init__(self, visible=True):
         self.value = ""
         self.clicks = 0
+        self.visible = visible
 
     async def fill(self, value, **_kwargs):
         self.value = value
@@ -75,7 +76,7 @@ class Element:
         self.clicks += 1
 
     async def is_visible(self):
-        return True
+        return self.visible
 
 
 class Locator:
@@ -120,11 +121,58 @@ class Frame:
 
 
 class Page:
-    def __init__(self, frames):
+    url = "https://www.icloud.com/icloudplus/"
+
+    def __init__(self, frames, entries=()):
         self.frames, self.notices = frames, []
+        self.entries = entries
+
+    def locator(self, selector):
+        assert selector == ".sign-in-button"
+        return Locator(self.entries)
 
     async def evaluate(self, _script, message):
         self.notices.append(message)
+
+
+@pytest.mark.parametrize("host", ["www.icloud.com", "www.icloud.com.cn"])
+def test_homepage_opens_login_once_then_continues_in_iframe(host):
+    async def run():
+        entry = Element()
+        page = Page([], [entry, Element(visible=False)])
+        page.url = "https://" + host + "/icloudplus/"
+        assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+        await assistant.step(page)
+        assert entry.clicks == 1 and assistant.stage == "login_entry_clicked"
+        await assistant.step(page)
+        assert entry.clicks == 1
+        frame, username = Frame(), Element()
+        frame.fields["#account_name_text_field"] = [username]
+        page.frames = [frame]
+        await assistant.step(page)
+        assert username.value == "owner@example.test" and frame.button.clicks == 1
+        assert entry.clicks == 1
+    asyncio.run(run())
+
+
+def test_existing_login_iframe_has_priority_over_homepage_entry():
+    frame, entry, username = Frame(), Element(), Element()
+    frame.fields["#account_name_text_field"] = [username]
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    asyncio.run(assistant.step(Page([frame], [entry])))
+    assert username.value == "owner@example.test" and entry.clicks == 0
+
+
+@pytest.mark.parametrize("kind", ["missing", "ambiguous", "hidden", "untrusted", "manual"])
+def test_unknown_or_manual_homepage_does_not_click(kind):
+    entry = Element(visible=kind != "hidden")
+    page = Page([], [] if kind == "missing" else [entry, Element()] if kind == "ambiguous" else [entry])
+    if kind == "untrusted":
+        page.url = "https://www.icloud.com.example.test/icloudplus/"
+    config = None if kind == "manual" else {"apple_id": "owner@example.test", "password": "SharedPassword!"}
+    assistant = browser_auth.LoginAssistant(config)
+    asyncio.run(assistant.step(page))
+    assert entry.clicks == 0 and not assistant.stopped
 
 
 @pytest.mark.parametrize("combined", [False, True])
