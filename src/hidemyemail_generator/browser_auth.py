@@ -14,7 +14,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 DEFAULT_DASHBOARD = "http://127.0.0.1:18741"
-_BUTTON = re.compile(r"^(继续|登录|Continue|Sign in)$", re.I)
+_ACCOUNT_BUTTON = re.compile(r"^(继续|Continue)$", re.I)
+_PASSWORD_BUTTON = re.compile(r"^(登录|登入|Sign\s+in)$", re.I)
 _VERIFY_BUTTON = re.compile(r"^(继续|验证|Continue|Verify)$", re.I)
 _CODE_TEXT = re.compile(r"双重认证|two.factor authentication|verification code|验证码", re.I)
 _SMS_TEXT = re.compile(r"短信|text message|sent.{0,30}(phone|number)", re.I)
@@ -94,6 +95,7 @@ class LoginAssistant:
         self.dashboard = str(config.get("dashboard_url") or DEFAULT_DASHBOARD)
         self.entry_clicked = False
         self.username_sent = self.password_sent = self.code_sent = self.stopped = False
+        self.remember_me_checked = None
         self.stage = "manual" if not self.apple_id or not self.password else "login_page"
         self.error_code = None
         self.secrets = [v for v in (self.apple_id, self.password) if v]
@@ -102,15 +104,43 @@ class LoginAssistant:
     def enabled(self):
         return bool(self.apple_id and self.password) and not self.stopped
 
-    async def _continue(self, frame, *, verification=False):
-        button = frame.get_by_role("button", name=_VERIFY_BUTTON if verification else _BUTTON)
-        candidates = [item for item in await button.all() if await item.is_visible()]
+    async def _button(self, frame, name, *, credential=False):
+        # Apple's two-step form reuses this ID while changing Continue to Sign in.
+        # Read the actual label so a visible password field cannot skip the final submit.
+        if credential:
+            known = frame.locator("button#sign-in")
+            if await known.count() == 1 and await known.is_visible():
+                label = await known.get_attribute("aria-label") or await known.inner_text(timeout=2000)
+                text = " ".join(label.split())
+                return known if name.fullmatch(text) else None
+        button = frame.get_by_role("button", name=name)
+        candidates = [item for item in await button.all()
+                      if await item.is_visible() and (credential or await item.is_enabled())]
         if len(candidates) != 1:
-            if not verification:
-                self.stage = "unknown_login_button"
-            return False
-        await candidates[0].click(timeout=2000)
-        return True
+            return None
+        return candidates[0]
+
+    async def _remember_login(self, frame):
+        checkbox = frame.locator("#remember-me")
+        count = await checkbox.count()
+        if count == 0:
+            return
+        self.stage = "remember_login"
+        if count != 1 or not await checkbox.is_enabled():
+            raise RuntimeError("remember_login_unavailable")
+        if not await checkbox.is_checked():
+            if await checkbox.is_visible():
+                await checkbox.check(timeout=2000)
+            else:
+                # The native input is hidden in Apple's current form; its label
+                # is the visible control and must be checked after clicking it.
+                label = frame.locator("#remember-me-label")
+                if await label.count() != 1 or not await label.is_visible():
+                    raise RuntimeError("remember_login_unavailable")
+                await label.click(timeout=2000)
+        self.remember_me_checked = await checkbox.is_checked()
+        if not self.remember_me_checked:
+            raise RuntimeError("remember_login_unavailable")
 
     async def step(self, page):
         if not self.enabled:
@@ -132,20 +162,34 @@ class LoginAssistant:
                 has_user = await username.count() == 1 and await username.is_visible()
                 has_password = await password.count() == 1 and await password.is_visible()
                 if has_user and not self.username_sent:
-                    await username.fill(self.apple_id, timeout=2000)
-                    if has_password:
-                        await password.fill(self.password, timeout=2000)
-                    # Set before clicking: navigation/timeouts must never replay credentials.
-                    self.username_sent = True
-                    self.password_sent = has_password
-                    self.stage = "password_submitted" if has_password else "account_submitted"
-                    await self._continue(frame)
-                    return
-                if has_password and self.username_sent and not self.password_sent:
+                    button = await self._button(frame, _ACCOUNT_BUTTON, credential=True)
+                    if button is not None:
+                        await username.fill(self.apple_id, timeout=2000)
+                        if not await button.is_enabled():
+                            self.stage = "waiting_account_submit"
+                            return
+                        self.username_sent = True
+                        self.stage = "account_submit_clicked"
+                        await button.click(timeout=2000)
+                        self.stage = "account_submitted"
+                        return
+                if has_password and not self.password_sent:
+                    button = await self._button(frame, _PASSWORD_BUTTON, credential=True)
+                    if button is None:
+                        self.stage = "waiting_password_submit"
+                        continue
+                    if has_user and not self.username_sent:
+                        await username.fill(self.apple_id, timeout=2000)
                     await password.fill(self.password, timeout=2000)
-                    self.password_sent = True
+                    await self._remember_login(frame)
+                    if not await button.is_enabled():
+                        self.stage = "waiting_password_submit"
+                        return
+                    # Set before clicking: navigation/timeouts must never replay credentials.
+                    self.username_sent = self.password_sent = True
+                    self.stage = "password_submit_clicked"
+                    await button.click(timeout=2000)
                     self.stage = "password_submitted"
-                    await self._continue(frame)
                     return
                 if self.password_sent and not self.code_sent:
                     text = await frame.locator("body").inner_text(timeout=2000)
@@ -169,7 +213,9 @@ class LoginAssistant:
                             await item.fill(digit, timeout=2000)
                     self.stage = "device_code_submitted"
                     # Many Apple forms submit after the sixth digit; only click a visible button.
-                    await self._continue(frame, verification=True)
+                    button = await self._button(frame, _VERIFY_BUTTON)
+                    if button is not None:
+                        await button.click(timeout=2000)
                     return
         except Exception as exc:
             self.stopped = True
@@ -208,6 +254,7 @@ async def save_failure(page, directory, assistant: LoginAssistant, reason: str, 
     diagnostic_id = uuid.uuid4().hex
     meta = {"id": diagnostic_id, "timestamp": datetime.now(timezone.utc).isoformat(),
             "stage": assistant.stage, "reason": reason, "error_code": assistant.error_code,
+            "remember_me_checked": assistant.remember_me_checked,
             "frames": [], "complete": False}
     try:
         directory = Path(directory)

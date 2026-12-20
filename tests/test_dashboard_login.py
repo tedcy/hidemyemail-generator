@@ -64,19 +64,35 @@ def test_dashboard_unavailable_does_not_expose_transport_error():
 
 
 class Element:
-    def __init__(self, visible=True):
+    def __init__(self, visible=True, enabled=True, checked=False, on_click=None, on_fill=None):
         self.value = ""
         self.clicks = 0
         self.visible = visible
+        self.enabled, self.checked, self.on_click = enabled, checked, on_click
+        self.on_fill = on_fill
 
     async def fill(self, value, **_kwargs):
         self.value = value
+        if self.on_fill:
+            self.on_fill()
 
     async def click(self, **_kwargs):
         self.clicks += 1
+        if self.on_click:
+            self.on_click()
 
     async def is_visible(self):
         return self.visible
+
+    async def is_enabled(self):
+        return self.enabled
+
+    async def is_checked(self):
+        return self.checked
+
+    async def check(self, **_kwargs):
+        self.checked = True
+        self.clicks += 1
 
 
 class Locator:
@@ -90,13 +106,28 @@ class Locator:
         return len(self.elements)
 
     async def is_visible(self):
-        return bool(self.elements)
+        return bool(self.elements) and await self.elements[0].is_visible()
+
+    async def is_enabled(self):
+        return await self.elements[0].is_enabled()
+
+    async def is_checked(self):
+        return await self.elements[0].is_checked()
+
+    async def click(self, **kwargs):
+        await self.elements[0].click(**kwargs)
+
+    async def check(self, **kwargs):
+        await self.elements[0].check(**kwargs)
 
     async def fill(self, value, **kwargs):
         await self.elements[0].fill(value, **kwargs)
 
     async def inner_text(self, **_kwargs):
         return self.text
+
+    async def get_attribute(self, _name):
+        return None
 
 
 class Frame:
@@ -108,6 +139,8 @@ class Frame:
         self.snapshots = 0
 
     def locator(self, selector):
+        if selector == "button#sign-in":
+            return Locator([self.button], self.button_name)
         return Locator(self.fields.get(selector, ()), self.text if selector == "body" else "")
 
     def get_by_role(self, role, name):
@@ -186,6 +219,7 @@ def test_login_each_stage_only_once_and_code_only_after_form(combined, digits):
         frame.fields["#account_name_text_field"] = [username]
         if combined:
             frame.fields["#password_text_field"] = [password]
+            frame.button_name = "Sign in"
         with patch.object(browser_auth, "device_code", return_value="123456") as code:
             await assistant.step(page)
             await assistant.step(page)
@@ -205,6 +239,79 @@ def test_login_each_stage_only_once_and_code_only_after_form(combined, digits):
             code.assert_called_once_with(browser_auth.DEFAULT_DASHBOARD, "owner@example.test")
             assert "".join(box.value for box in boxes) == "123456"
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("label", ["登录", "Sign in"])
+def test_visible_password_during_continue_does_not_skip_final_signin(label):
+    async def run():
+        frame = Frame()
+        username, password = Element(), Element()
+        frame.fields = {"#account_name_text_field": [username], "#password_text_field": [password]}
+        page = Page([frame])
+        assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+        await assistant.step(page)
+        await assistant.step(page)
+        assert frame.button.clicks == 1 and assistant.username_sent and not assistant.password_sent
+        assert password.value == ""
+        frame.button_name, frame.button.enabled = label, False
+        await assistant.step(page)
+        assert frame.button.clicks == 1 and not assistant.password_sent
+        frame.button.enabled = True
+        await assistant.step(page)
+        await assistant.step(page)
+        assert frame.button.clicks == 2 and assistant.password_sent
+        assert password.value == "SharedPassword!" and assistant.stage == "password_submitted"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_button_initially_disabled_until_credentials_are_filled(combined):
+    frame = Frame()
+    frame.button.enabled = False
+    frame.button_name = "登录" if combined else "继续"
+    username, password = Element(), Element()
+    field = password if combined else username
+    field.on_fill = lambda: setattr(frame.button, "enabled", True)
+    frame.fields = {"#account_name_text_field": [username]}
+    if combined:
+        frame.fields["#password_text_field"] = [password]
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    asyncio.run(assistant.step(Page([frame])))
+    assert frame.button.clicks == 1 and assistant.username_sent
+    assert assistant.password_sent == combined
+
+
+@pytest.mark.parametrize("visible,checked", [(False, False), (False, True), (True, False), (True, True)])
+def test_remember_me_is_checked_before_final_submit_without_toggling_off(visible, checked):
+    frame = Frame()
+    frame.button_name = "登录"
+    checkbox = Element(visible=visible, checked=checked)
+    label = Element(on_click=lambda: setattr(checkbox, "checked", not checkbox.checked))
+    frame.fields = {"#account_name_text_field": [Element()], "#password_text_field": [Element()],
+                    "#remember-me": [checkbox], "#remember-me-label": [label]}
+    submitted = []
+    frame.button.on_click = lambda: submitted.append(checkbox.checked)
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    asyncio.run(assistant.step(Page([frame])))
+    asyncio.run(assistant.step(Page([frame])))
+    assert submitted == [True] and checkbox.checked and assistant.remember_me_checked
+    assert label.clicks == int(not visible and not checked)
+    assert checkbox.clicks == int(visible and not checked)
+
+
+def test_remember_me_click_that_does_not_check_stops_before_submission():
+    frame = Frame()
+    frame.button_name = "登录"
+    checkbox, label = Element(visible=False), Element()
+    frame.fields = {"#account_name_text_field": [Element()], "#password_text_field": [Element()],
+                    "#remember-me": [checkbox], "#remember-me-label": [label]}
+    assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    page = Page([frame])
+    asyncio.run(assistant.step(page))
+    asyncio.run(assistant.step(page))
+    assert label.clicks == 1 and frame.button.clicks == 0
+    assert assistant.stopped and not assistant.password_sent and assistant.remember_me_checked is False
+    assert page.notices and assistant.stage == "remember_login"
 
 
 @pytest.mark.parametrize("kind", ["sms", "unknown", "untrusted"])
@@ -242,10 +349,12 @@ def test_failure_captures_main_and_cross_origin_frame_with_secret_seed(tmp_path)
     script = tmp_path / "script.js"
     script.write_text("(() => {const secrets = new Set();return {};})()")
     assistant = browser_auth.LoginAssistant({"apple_id": "owner@example.test", "password": "SharedPassword!"})
+    assistant.remember_me_checked = True
     key = asyncio.run(browser_auth.save_failure(Page(frames), tmp_path, assistant, "authorization_timeout", str(script)))
     summary = json.loads((tmp_path / (key + ".json")).read_text())
     dom = gzip.decompress((tmp_path / (key + ".dom.json.gz")).read_bytes()).decode()
     assert len(summary["frames"]) == 2 and all(frame.snapshots == 1 for frame in frames)
+    assert summary["remember_me_checked"] == assistant.remember_me_checked
     assert '"id": "password_text_field"' in dom and '"visible": true' in dom
     for secret in ("SharedPassword!", "owner@example.test", "QuerySecret"):
         assert secret not in dom and secret not in json.dumps(summary)
